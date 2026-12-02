@@ -2,6 +2,8 @@
 import { trackMetaEvent } from '../utils/pixel';
 import { prepareCustomerTrackingData } from '../utils/hash';
 import { getCartToken, resetCartToken, syncCart } from '../utils/cartSync';
+import { detectLocationFromAddress, GeoEntity } from '../utils/addressGeoDetector';
+import SearchableSelect from '../components/SearchableSelect';
 
 import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
@@ -43,15 +45,6 @@ interface AddressItem {
   division?: { name: string; bn_name?: string };
   district?: { name: string; bn_name?: string };
   upazila?: { name: string; bn_name?: string };
-}
-
-interface GeoEntity {
-  id: number;
-  name: string;
-  bn_name?: string;
-  division_id?: number;
-  district_id?: number;
-  country_id?: number;
 }
 
 interface DeliveryZone {
@@ -127,6 +120,8 @@ export default function CheckoutPage() {
   const [detectedDivisionId, setDetectedDivisionId] = useState<number | null>(null);
   const [detectedDistrictId, setDetectedDistrictId] = useState<number | null>(null);
   const [detectedUpazilaId, setDetectedUpazilaId] = useState<number | null>(null);
+  const [manualDistrictId, setManualDistrictId] = useState<number | null>(null);
+  const [showManualDistrictPicker, setShowManualDistrictPicker] = useState(false);
   const [detectedLabels, setDetectedLabels] = useState<{
     upazila?: string;
     district?: string;
@@ -211,147 +206,53 @@ export default function CheckoutPage() {
       setDetectedDivisionId(null);
       setDetectedDistrictId(null);
       setDetectedUpazilaId(null);
+      setManualDistrictId(null);
+      setShowManualDistrictPicker(false);
       setDetectedLabels({});
       return;
     }
 
-    const norm = billingAddress.toLowerCase().replace(/[,.-]/g, ' ');
-    const words = norm.split(/\s+/).filter(Boolean);
-
-    let matchedUpazila: GeoEntity | null = null;
-    let matchedDistrict: GeoEntity | null = null;
-    let matchedDivision: GeoEntity | null = null;
-
-    // 1. Check Upazila match (longer names checked first)
-    const sortedUpazilas = [...upazilas].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
-    for (const u of sortedUpazilas) {
-      const uName = (u.name || '').toLowerCase().trim();
-      const uBnName = (u.bn_name || '').trim();
-      if (uName && uName.length >= 3 && (norm.includes(uName) || words.includes(uName))) {
-        matchedUpazila = u;
-        break;
-      }
-      if (uBnName && uBnName.length >= 2 && billingAddress.includes(uBnName)) {
-        matchedUpazila = u;
-        break;
-      }
+    const result = detectLocationFromAddress(billingAddress, districts, upazilas, divisions);
+    setDetectedUpazilaId(result.upazilaId);
+    setDetectedDistrictId(result.districtId);
+    setDetectedDivisionId(result.divisionId);
+    if (!manualDistrictId) {
+      setDetectedLabels(result.labels);
     }
+  }, [billingAddress, upazilas, districts, divisions, manualDistrictId]);
 
-    // If upazila matched, find its district
-    if (matchedUpazila && matchedUpazila.district_id) {
-      matchedDistrict = districts.find(d => d.id === matchedUpazila?.district_id) || null;
+  const sortedDistrictOptions = useMemo(
+    () => [...districts].sort((a, b) => a.name.localeCompare(b.name)).map((d) => ({ id: d.id, name: d.name })),
+    [districts]
+  );
+
+  const effectiveCustomDistrictId = manualDistrictId ?? detectedDistrictId;
+  const effectiveCustomDivisionId = useMemo(() => {
+    if (manualDistrictId) {
+      return districts.find((d) => Number(d.id) === Number(manualDistrictId))?.division_id || null;
     }
-
-    // 2. Check District match directly
-    if (!matchedDistrict) {
-      const sortedDistricts = [...districts].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
-      for (const d of sortedDistricts) {
-        const dName = (d.name || '').toLowerCase().trim();
-        const dBnName = (d.bn_name || '').trim();
-        if (dName && dName.length >= 3 && (norm.includes(dName) || words.includes(dName))) {
-          matchedDistrict = d;
-          break;
-        }
-        if (dBnName && dBnName.length >= 2 && billingAddress.includes(dBnName)) {
-          matchedDistrict = d;
-          break;
-        }
-      }
+    return detectedDivisionId;
+  }, [manualDistrictId, districts, detectedDivisionId]);
+  const effectiveCustomUpazilaId = useMemo(() => {
+    if (manualDistrictId) {
+      const upazila = upazilas.find((u) => Number(u.id) === Number(detectedUpazilaId));
+      return upazila && Number(upazila.district_id) === Number(manualDistrictId) ? upazila.id : null;
     }
+    return detectedUpazilaId;
+  }, [manualDistrictId, upazilas, detectedUpazilaId]);
 
-    // 2b. Multi-name slash parser helper for districts & upazilas
-    if (!matchedDistrict) {
-      for (const d of districts) {
-        if (!d.name) continue;
-        const subNames = d.name.toLowerCase().split(/[/|,()-]+/).map(s => s.trim()).filter(Boolean);
-        for (const sn of subNames) {
-          if (sn.length >= 3 && (norm.includes(sn) || words.includes(sn))) {
-            matchedDistrict = d;
-            break;
-          }
-        }
-        if (matchedDistrict) break;
-      }
-    }
-
-    // 3. Known famous Dhaka & Chittagong neighborhoods/sub-areas -> auto map to district
-    const chittagongAreas = [
-      'chittagong', 'chattogram', 'chattagram', 'ctg', 'agrabad', 'gec', 'nasirabad',
-      'halishahar', 'khulshi', 'panchlaish', 'patenga', 'muradpur', 'bahaddarhat',
-      'chawkbazar', 'kotwali', 'chandgaon', 'pahartali', 'akbar shah', 'bakalia',
-      'bayezid', 'epz', 'karnafuli', 'আগ্রাবাদ', 'জিইসি', 'নাসিরাবাদ', 'হালিশহর',
-      'চট্টগ্রাম', 'চিটাগাং', 'খুলশী', 'পাঁচলাইশ', 'পতেঙ্গা', 'মুরাদপুর', 'বহদ্দারহাট', 'চকবাজার'
-    ];
-    const dhakaAreas = [
-      'dhanmondi', 'mirpur', 'gulshan', 'banani', 'uttara', 'motijheel', 'mohammadpur',
-      'badda', 'bashundhara', 'rampura', 'jatrabari', 'old dhaka', 'puran dhaka', 'farmgate',
-      'mohakhali', 'lalbagh', 'tejgaon', 'khilgaon', 'malibagh', 'shantinagar', 'pallabi',
-      'kafrul', 'cantonment', 'wari', 'keraniganj', 'savar', 'dhamrai', 'ashulia', 'tongie', 'bawnia',
-      'ধানমন্ডি', 'মিরপুর', 'গুলশান', 'বনানী', 'উত্তরা', 'মতিঝিল', 'মোহাম্মদপুর', 'বাড্ডা',
-      'বসুন্ধরা', 'রামপুরা', 'যাত্রাবাড়ী', 'ফার্মগেট', 'মহাখালী', 'লালবাগ', 'তেজগাঁও', 'খিলগাঁও'
-    ];
-    if (!matchedDistrict) {
-      for (const area of dhakaAreas) {
-        if (norm.includes(area) || billingAddress.includes(area)) {
-          matchedDistrict = districts.find(d => (d.name || '').toLowerCase() === 'dhaka') || null;
-          // Also set as upazila label if suitable
-          if (!matchedUpazila) {
-            const foundThana = upazilas.find(u => (u.name || '').toLowerCase().includes(area));
-            if (foundThana) matchedUpazila = foundThana;
-          }
-          break;
-        }
-      }
-    }
-
-    if (!matchedDistrict) {
-      for (const area of chittagongAreas) {
-        if (norm.includes(area) || billingAddress.includes(area)) {
-          matchedDistrict = districts.find(d => {
-            const dn = (d.name || '').toLowerCase();
-            return dn.includes('chitta') || dn.includes('chatta') || dn.includes('chatto');
-          }) || null;
-          if (!matchedUpazila) {
-            const foundThana = upazilas.find(u => (u.name || '').toLowerCase().includes(area));
-            if (foundThana) matchedUpazila = foundThana;
-          }
-          break;
-        }
-      }
-    }
-
-    // 4. If district matched, find its division
-    if (matchedDistrict && matchedDistrict.division_id) {
-      matchedDivision = divisions.find(div => div.id === matchedDistrict?.division_id) || null;
-    }
-
-    // 5. If no division yet, match division directly
-    if (!matchedDivision) {
-      for (const div of divisions) {
-        const divName = (div.name || '').toLowerCase().trim();
-        const divBnName = (div.bn_name || '').trim();
-        if (divName && divName.length >= 3 && (norm.includes(divName) || words.includes(divName))) {
-          matchedDivision = div;
-          break;
-        }
-        if (divBnName && divBnName.length >= 2 && billingAddress.includes(divBnName)) {
-          matchedDivision = div;
-          break;
-        }
-      }
-    }
-
-    // Set state
-    setDetectedUpazilaId(matchedUpazila ? matchedUpazila.id : null);
-    setDetectedDistrictId(matchedDistrict ? matchedDistrict.id : null);
-    setDetectedDivisionId(matchedDivision ? matchedDivision.id : (matchedDistrict?.division_id || null));
-
+  const handleManualDistrictSelect = (val: string | number) => {
+    const id = Number(val);
+    const chosenDistrict = districts.find((d) => Number(d.id) === id);
+    if (!chosenDistrict) return;
+    const chosenDivision = divisions.find((div) => Number(div.id) === Number(chosenDistrict.division_id));
+    setManualDistrictId(chosenDistrict.id);
     setDetectedLabels({
-      upazila: matchedUpazila?.name,
-      district: matchedDistrict?.name,
-      division: matchedDivision?.name,
+      district: chosenDistrict.name,
+      division: chosenDivision?.name,
     });
-  }, [billingAddress, upazilas, districts, divisions]);
+    setShowManualDistrictPicker(false);
+  };
 
   // Fetch saved addresses if logged in
   useEffect(() => {
@@ -426,7 +327,7 @@ export default function CheckoutPage() {
   
   const effectiveDistrictId = (user && addressMode === 'saved' && selectedSavedAddr)
     ? selectedSavedAddr.district_id
-    : detectedDistrictId;
+    : effectiveCustomDistrictId;
 
   const matchedZone = useMemo(() => {
     if (effectiveDistrictId && deliveryZones.length > 0) {
@@ -436,25 +337,28 @@ export default function CheckoutPage() {
       if (directMatch) return directMatch;
     }
 
-    // Default fallback zone based on district name or default first zone
-    if (deliveryZones.length > 0) {
-      if (detectedLabels.district?.toLowerCase() === 'dhaka') {
+    // Only infer Inside/Outside Dhaka when a district was resolved (never default unknown addresses to Inside Dhaka)
+    if (deliveryZones.length > 0 && effectiveDistrictId && detectedLabels.district) {
+      if (detectedLabels.district.toLowerCase() === 'dhaka') {
         return deliveryZones.find(z => z.name.toLowerCase().includes('inside dhaka')) || deliveryZones[0];
       }
-      if (detectedLabels.district && detectedLabels.district.toLowerCase() !== 'dhaka') {
-        return deliveryZones.find(z => z.name.toLowerCase().includes('outside dhaka')) || deliveryZones[deliveryZones.length - 1];
-      }
-      return deliveryZones[0];
+      return deliveryZones.find(z => z.name.toLowerCase().includes('outside dhaka')) || deliveryZones[deliveryZones.length - 1];
     }
     return null;
   }, [effectiveDistrictId, deliveryZones, detectedLabels.district]);
 
-  const activeZoneName = matchedZone ? matchedZone.name : (detectedLabels.district ? (detectedLabels.district.toLowerCase() === 'dhaka' ? 'Inside Dhaka' : 'Outside Dhaka') : 'Standard Delivery');
+  const activeZoneName = matchedZone
+    ? matchedZone.name
+    : (effectiveDistrictId && detectedLabels.district
+      ? (detectedLabels.district.toLowerCase() === 'dhaka' ? 'Inside Dhaka' : 'Outside Dhaka')
+      : (districts.length > 0 ? 'Select District' : 'Standard Delivery'));
 
-  // Use exact backend delivery zone fee
-  const baseDeliveryFee = matchedZone 
-    ? Number(matchedZone.delivery_fee) 
-    : (detectedLabels.district ? (detectedLabels.district.toLowerCase() === 'dhaka' ? 80 : 180) : 80);
+  // Use exact backend delivery zone fee; avoid charging wrong Inside Dhaka fee when district is unresolved
+  const baseDeliveryFee = matchedZone
+    ? Number(matchedZone.delivery_fee)
+    : (effectiveDistrictId && detectedLabels.district
+      ? (detectedLabels.district.toLowerCase() === 'dhaka' ? 80 : 150)
+      : 0);
   const shippingCost = cart.length === 0 ? 0 : baseDeliveryFee;
   const total = subtotal - discountAmount + shippingCost;
 
@@ -570,6 +474,11 @@ export default function CheckoutPage() {
         showToast('Please enter your delivery address.', 'error');
         return;
       }
+      if (districts.length > 0 && !effectiveCustomDistrictId) {
+        setShowManualDistrictPicker(true);
+        showToast('Could not detect your district automatically. Please select your district.', 'error');
+        return;
+      }
     }
 
     setIsSubmitting(true);
@@ -609,15 +518,15 @@ export default function CheckoutPage() {
 
       const finalDivisionId = (user && addressMode === 'saved' && selectedSavedAddr) 
         ? selectedSavedAddr.division_id 
-        : detectedDivisionId;
+        : effectiveCustomDivisionId;
 
       const finalDistrictId = (user && addressMode === 'saved' && selectedSavedAddr) 
         ? selectedSavedAddr.district_id 
-        : detectedDistrictId;
+        : effectiveCustomDistrictId;
 
       const finalUpazilaId = (user && addressMode === 'saved' && selectedSavedAddr) 
         ? selectedSavedAddr.upazila_id 
-        : detectedUpazilaId;
+        : effectiveCustomUpazilaId;
 
       const activeOfferId = (cart.find((i: CartItem) => i.offer_id)?.offer_id) 
         || (typeof window !== 'undefined' ? Number(sessionStorage.getItem('active_offer_id')) || null : null);
@@ -1283,24 +1192,61 @@ export default function CheckoutPage() {
                     />
                   </div>
 
-                  {/* Auto-detected location indicator badge */}
+                  {/* Auto-detected location indicator badge + Manual district fallback/override */}
                   {billingAddress.trim().length > 0 && (
-                    <div className="mt-1">
-                      {detectedLabels.district || detectedLabels.upazila ? (
-                        <div className="flex items-center gap-2 px-3 py-2 bg-emerald-50 border border-emerald-200/70 rounded-lg text-emerald-800 text-[11px] font-bold animate-fadeIn">
+                    <div className="mt-1 flex flex-col gap-2">
+                      {effectiveCustomDistrictId && detectedLabels.district ? (
+                        <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-emerald-50 border border-emerald-200/70 rounded-lg text-emerald-800 text-[11px] font-bold animate-fadeIn">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
                           <span className="truncate">
-                            Location: <span className="font-extrabold">{detectedLabels.upazila ? `${detectedLabels.upazila}, ` : ''}{detectedLabels.district}</span>
+                            Location: <span className="font-extrabold">{!manualDistrictId && detectedLabels.upazila ? `${detectedLabels.upazila}, ` : ''}{detectedLabels.district}</span>
                             {detectedLabels.division && detectedLabels.division !== detectedLabels.district && ` (${detectedLabels.division} Division)`}
                           </span>
-                          <span className="ml-auto text-[10px] uppercase tracking-wider bg-emerald-600 text-white px-2 py-0.5 rounded font-black whitespace-nowrap">
-                            {activeZoneName} (৳{shippingCost})
-                          </span>
+                          <div className="ml-auto flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setShowManualDistrictPicker((prev) => !prev)}
+                              className="text-[10px] underline text-emerald-700 hover:text-emerald-950 font-bold cursor-pointer"
+                            >
+                              {showManualDistrictPicker ? 'Hide' : 'Change'}
+                            </button>
+                            <span className="text-[10px] uppercase tracking-wider bg-emerald-600 text-white px-2 py-0.5 rounded font-black whitespace-nowrap">
+                              {activeZoneName} (৳{shippingCost})
+                            </span>
+                          </div>
                         </div>
                       ) : (
-                        <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-100 border border-slate-200/80 rounded-lg text-slate-600 text-[10.5px] font-medium">
+                        <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-amber-800 text-[11px] font-semibold">
                           <Sparkles className="w-3.5 h-3.5 text-brand-orange flex-shrink-0" />
-                          <span>Type your district or area (e.g. Dhaka, Chittagong, Sylhet) to auto-detect delivery zone.</span>
+                          <span>District not recognized automatically (check spelling or select your district below).</span>
+                        </div>
+                      )}
+
+                      {(showManualDistrictPicker || (districts.length > 0 && !effectiveCustomDistrictId)) && (
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center justify-between">
+                            <label className="text-[10px] font-black text-slate-500 uppercase tracking-wider">
+                              Select Delivery District *
+                            </label>
+                            {manualDistrictId && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setManualDistrictId(null);
+                                  setShowManualDistrictPicker(false);
+                                }}
+                                className="text-[10px] font-bold text-slate-400 hover:text-slate-700 underline cursor-pointer"
+                              >
+                                Reset to auto-detect
+                              </button>
+                            )}
+                          </div>
+                          <SearchableSelect
+                            options={sortedDistrictOptions}
+                            value={effectiveCustomDistrictId || ''}
+                            onChange={handleManualDistrictSelect}
+                            placeholder="Search & select district (e.g. Dhaka, Narayanganj, Magura)"
+                          />
                         </div>
                       )}
                     </div>
@@ -1491,8 +1437,14 @@ export default function CheckoutPage() {
                     </span>
                   )}
                 </span>
-                <span className={shippingCost === 0 ? 'text-emerald-600 font-bold' : ''}>
-                  {shippingCost === 0 ? 'FREE' : `BDT ${shippingCost}`}
+                <span className={
+                  !effectiveDistrictId && districts.length > 0
+                    ? 'text-amber-600 font-bold'
+                    : (shippingCost === 0 ? 'text-emerald-600 font-bold' : '')
+                }>
+                  {!effectiveDistrictId && districts.length > 0
+                    ? 'Select district'
+                    : (shippingCost === 0 ? 'FREE' : `BDT ${shippingCost}`)}
                 </span>
               </div>
             </div>
